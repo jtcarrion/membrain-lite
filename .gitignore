@@ -1,0 +1,41 @@
+# tomograms, masks and other data
+*.mrc
+*.mrcs
+*.rec
+*.map
+*.st
+*.ali
+*.mrc.gz
+*.npy
+*.npz
+*.h5
+*.hdf
+*.zarr/
+*.tif
+*.tiff
+*.eer
+*.star
+*.tomostar
+*.csv
+# other models and checkpoints
+*.pth
+*.pt
+*.ckpt
+# the released weights are the only arrays that belong here
+!assets/unet_empiar13391_20A.npz
+!claude-skill/membrane-fast/assets/unet_empiar13391_20A.npz
+# outputs and local files
+masks/
+my_model/
+*.out
+*.log
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+.DS_Store
+
+# local benchmark data and results
+benchmark_13391/
+benchmark_dataset_screen/
