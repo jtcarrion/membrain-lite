@@ -1,13 +1,6 @@
 # membrain-lite
 
-Quick membrane masks for cryo-ET tomograms, and the distance from each particle pick to the nearest membrane. One script, one small 3D U-Net, weights included.
-
-**Why use it?** It is about 6-9x faster per tomogram than [MemBrain-seg](https://github.com/teamtomo/membrain-seg)'s fast setting (several tomograms in one command, whole command timed, one A100 GPU).
-
-**Good for:** finding or filtering picks near membranes, quick looks, many tomograms.
-**Not for:** membrane thickness, curvature, separate leaflets or a final segmentation. Masks have 20 Å voxels; use MemBrain-seg for those.
-
-> Independent project, not affiliated with or endorsed by the MemBrain authors. The network learned from MemBrain-seg masks.
+Quick membrane masks for cryoET tomograms and distance distributions from 3D particle locations to the nearest membrane. One script, one small 3D U-Net, weights included. This is adapted from MemBrain v2 as described here {https://www.nature.com/articles/s41592-026-03178-8). Not as good as MemBrain but very fast!
 
 ## Install
 
@@ -28,9 +21,9 @@ python scripts/fastmem.py segment TS_001.mrc TS_002.mrc --out masks --png
 
 You get `TS_001_membrane.mrc` (0/1 mask, 20 Å voxels), a picture to check, and `summary.csv`.
 
-## Before you start: two things that matter
+## Notes:
 
-1. **Density must be dark.** If membranes and ribosomes are *bright* in your tomogram, add `--light`. WarpTools inverts contrast unless you reconstruct with `--dont_invert`, so check. The wrong contrast still gives a mask, just a wrong one. The tool prints a warning if it suspects a problem, but it can be a false alarm: look at your tomogram before adding `--light`.
+1. **Density must be dark.** If membranes are *bright* in your tomogram, add `--light`. WarpTools inverts contrast unless you reconstruct with `--dont_invert`, so check. The wrong contrast still gives a mask, just a wrong one. 
 2. **Use deconvolved tomograms**, such as WarpTools `reconstruction/deconv`. Raw ones give many false membranes.
 
 Then **look at the `--png` pictures** for a few tomograms before trusting the rest.
