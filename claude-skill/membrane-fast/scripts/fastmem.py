@@ -48,14 +48,26 @@ def load_weights(path, device):
 
 
 # ---------- volumes ----------
-def resample(v, apix):
-    """Mean-bin when VOX/apix is a whole number, otherwise area-average onto the nearest 20 A grid."""
+def _bin(x, apix):
+    """Tensor -> tensor on the same device. Mean-bin when VOX/apix is a whole number (edge voxels that do not fill a bin are dropped),
+    otherwise area-average onto the nearest 20 A grid."""
     f = VOX / apix; k = int(round(f))
-    if k >= 1 and abs(f - k) < .02 * k:
-        n = [s // k * k for s in v.shape]
-        return v[:n[0], :n[1], :n[2]].reshape(n[0] // k, k, n[1] // k, k, n[2] // k, k).mean((1, 3, 5))
+    if k >= 1 and abs(f - k) < .02 * k: return Fn.avg_pool3d(x[None, None], k)[0, 0]
     if f < 1: print(f'WARNING: {apix:g} A voxels are coarser than 20 A; membranes may already be lost', file=sys.stderr)
-    return Fn.interpolate(torch.from_numpy(v)[None, None], size=[max(1, int(round(s / f))) for s in v.shape], mode='area')[0, 0].numpy()
+    return Fn.interpolate(x[None, None], size=[max(1, int(round(s / f))) for s in x.shape], mode='area')[0, 0]
+
+
+def _on_device(job, device):
+    """Run job(device); if the GPU runs out of memory (a very large tomogram), do it on the CPU instead."""
+    try: return job(device)
+    except RuntimeError as e:
+        if str(device) == 'cpu' or 'out of memory' not in str(e): raise
+        torch.cuda.empty_cache(); print('  note: not enough GPU memory to resample this tomogram; using the CPU', file=sys.stderr); return job('cpu')
+
+
+def resample(v, apix, device='cpu'):
+    """NumPy volume -> NumPy volume at 20 A. The arithmetic runs on `device` (the GPU is about 40x faster than NumPy here)."""
+    return _on_device(lambda d: _bin(torch.from_numpy(np.ascontiguousarray(v, np.float32)).to(d), apix).cpu().numpy(), device)
 
 
 def header(path, apix=None):
@@ -64,18 +76,20 @@ def header(path, apix=None):
     return apix or a, sh
 
 
-def load_image(path, apix=None, z0=None, z1=None, light=False):
-    """-> slab at 20 A, density bright, mean 0, SD 1, clipped to +-5."""
+def load_image(path, apix=None, z0=None, z1=None, light=False, device='cpu'):
+    """-> slab at 20 A, density bright, mean 0, SD 1, clipped to +-5. Resampling and normalising run on `device`."""
     apix, _ = header(path, apix)
-    with mrcfile.mmap(path, permissive=True, mode='r') as m: v = resample(np.array(m.data[z0:z1], np.float32), apix)
-    v = (v - v.mean()) / v.std()
-    return np.clip(v if light else -v, -5, 5).astype(np.float32)
+    with mrcfile.mmap(path, permissive=True, mode='r') as m: v = np.array(m.data[z0:z1], np.float32)
+    def job(d):
+        x = _bin(torch.from_numpy(v).to(d), apix); x = (x - x.mean()) / x.std(unbiased=False)
+        return torch.clamp(x if light else -x, -5, 5).cpu().numpy()
+    return _on_device(job, device)
 
 
-def load_mask(path, z0=None, z1=None, apix=None):
+def load_mask(path, z0=None, z1=None, apix=None, device='cpu'):
     apix, _ = header(path, apix)
     with mrcfile.mmap(path, permissive=True, mode='r') as m: v = (np.array(m.data[z0:z1]) > 0).astype(np.float32)
-    return clean(resample(v, apix) >= .25)
+    return clean(resample(v, apix, device) >= .25)
 
 
 def clean(m, k=MIN_VOXELS):
@@ -139,7 +153,7 @@ def segment(a):
         todo = list(zip(a.tomograms, stems)); fut = {}; flip = []
         for n, (t, stem) in enumerate(todo):
             for t2, s2 in todo[n:n + 3]:                                        # read ahead, at most 3 volumes in memory
-                if s2 not in fut: fut[s2] = io.submit(load_image, t2, a.apix, z0, z1, a.light)
+                if s2 not in fut: fut[s2] = io.submit(load_image, t2, a.apix, z0, z1, a.light, dev)
             v = fut.pop(stem).result(); fut[stem] = None; apix, full = header(t, a.apix); t0 = time.time(); p = infer(net, v, dev); m = clean(p > th); dt = time.time() - t0
             f = VOX / apix; k = int(round(f)); whole = k >= 1 and abs(f - k) < .02 * k; shape = [s // k if whole else max(1, int(round(s / f))) for s in full]; off = (z0 or 0) / (k if whole else f); o = int(round(off))
             if whole and (z0 or 0) % k: print(f'  note: z0 is not a multiple of {k}; the mask is shifted by under one 20 A voxel')
@@ -175,11 +189,11 @@ def quicklook(path, v, m, title):
     fig.tight_layout(); fig.savefig(path, dpi=80); plt.close(fig)
 
 
-def read_pairs(path, split, light):
+def read_pairs(path, split, light, device='cpu'):
     R = [r for r in csv.DictReader(open(path)) if r['split'] == split]
     def one(r):
         z0, z1 = (int(r[k]) if r.get(k) else None for k in ('z0', 'z1')); m0, m1 = (int(r[k]) if r.get(k) else None for k in ('mask_z0', 'mask_z1')) if 'mask_z0' in r else (z0, z1)
-        x, y = load_image(r['tomogram'], None, z0, z1, light), load_mask(r['mask'], m0, m1)
+        x, y = load_image(r['tomogram'], None, z0, z1, light, device), load_mask(r['mask'], m0, m1, device=device)
         if x.shape != y.shape: raise SystemExit(f"{r['tomogram']}: image {x.shape} and mask {y.shape} differ at 20 A; both must cover the same volume")
         if y.mean() < .001: print(f"WARNING: {r['mask']} is nearly empty ({100 * y.mean():.2f} %)")
         return os.path.basename(r['tomogram']), x, y
@@ -223,13 +237,13 @@ def train(a):
     if os.path.exists(w): raise SystemExit(f'{w} exists: use a new --out folder')
     names = {s: {r['tomogram'] for r in csv.DictReader(open(a.pairs)) if r['split'] == s} for s in ('train', 'test')}
     if not names['train'] or not names['test'] or names['train'] & names['test']: raise SystemExit('pairs.csv needs train and test rows, with no tomogram in both')
-    tr = read_pairs(a.pairs, 'train', a.light); t0 = time.time(); net = fit(tr, a.steps, dev, a.init, seed=a.seed); print(f'trained on {len(tr)} tomograms in {time.time() - t0:.0f} s')
+    tr = read_pairs(a.pairs, 'train', a.light, dev); t0 = time.time(); net = fit(tr, a.steps, dev, a.init, seed=a.seed); print(f'trained on {len(tr)} tomograms in {time.time() - t0:.0f} s')
     P = [infer(net, x, dev) for _, x, _ in tr]; g = {t: np.mean([measure(p, y, t)['dice'] for p, (_, _, y) in zip(P, tr)]) for t in (.3, .5, .7)}; th = max(g, key=g.get); print('threshold', th, '(chosen on the training tomograms)')
-    save_weights(net, w, threshold=th, voxel_A=VOX, trained_on=[n for n, _, _ in tr], steps=a.steps, seed=a.seed, init=a.init); print('held-out tomograms:'); report(net, read_pairs(a.pairs, 'test', a.light), th, dev, os.path.join(a.out, 'test_scores.csv'))
+    save_weights(net, w, threshold=th, voxel_A=VOX, trained_on=[n for n, _, _ in tr], steps=a.steps, seed=a.seed, init=a.init); print('held-out tomograms:'); report(net, read_pairs(a.pairs, 'test', a.light, dev), th, dev, os.path.join(a.out, 'test_scores.csv'))
 
 
 def score(a):
-    dev = a.device or ('cuda' if torch.cuda.is_available() else 'cpu'); net, meta = load_weights(a.weights, dev); report(net, read_pairs(a.pairs, 'test', a.light), a.threshold or meta['threshold'], dev, a.out)
+    dev = a.device or ('cuda' if torch.cuda.is_available() else 'cpu'); net, meta = load_weights(a.weights, dev); report(net, read_pairs(a.pairs, 'test', a.light, dev), a.threshold or meta['threshold'], dev, a.out)
 
 
 if __name__ == '__main__':
