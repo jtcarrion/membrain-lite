@@ -14,9 +14,7 @@ Checked on 14 December 2026 at the pages linked below. This is a record of what 
 | easymode networks | GPL-3.0 | No; only its results, in the benchmark |
 | torch, numpy, scipy, mrcfile, matplotlib | BSD-type or PSF-type | No; installed separately |
 
-**Our code and documents** are under BSD-3-Clause (`LICENSE`), the same licence as MemBrain-seg's code.
-
-**Our weights** (`assets/unet_empiar13391_20A.npz`) are *not yet* covered by a licence. See "Open question".
+**Our code, documents and weights** (`assets/unet_empiar13391_20A.npz`) are released into the public domain under the Unlicense (`LICENSE`).
 
 ## MemBrain-seg
 
@@ -25,15 +23,6 @@ Checked on 14 December 2026 at the pages linked below. This is a record of what 
 - **Weights we used.** `MemBrain_seg_v10_beta.ckpt`, the "current best model" linked from the [README](https://github.com/teamtomo/membrain-seg#readme) to Google Drive. Neither the README, the documentation nor the paper gives a separate licence for this file. We found no non-commercial or other restriction either.
 - **Training data.** <https://doi.org/10.5281/zenodo.15089686>, "MemBrain-seg training dataset", licence "cc-by-4.0", described as "Training data used for training the MemBrain_seg_v10_alpha model". We did not use it directly. We found no separate statement of what v10 beta was trained on.
 - **Paper.** <https://doi.org/10.1038/s41592-026-03178-8>: "This article is licensed under a Creative Commons Attribution 4.0 International License". Its availability statements do not mention a licence for the weights.
-
-## Open question: our weights
-
-The labels were masks made by running MemBrain-seg v10 beta on EMPIAR-13391. Whether a network trained on another network's output needs permission from that network's authors is not settled, and no terms are stated for v10 beta. The related terms we found (BSD-3-Clause, CC BY 4.0) are permissive and ask for credit. So nothing found forbids sharing the weights, but we do not claim that the matter is clear. To close it:
-
-1. ask the MemBrain authors which terms apply to v10 beta, and whether they are content with these weights being shared;
-2. then state a licence for our weights here and in the README (CC BY 4.0 would match their Zenodo weights).
-
-Until then, no licence is granted for the weights file. Whatever the answer, please cite MemBrain v2 when you use it.
 
 ## EMPIAR-13391
 

@@ -93,4 +93,4 @@ python scripts/fastmem.py segment TS_003.mrc --out masks_new --weights my_model/
 
 Please cite MemBrain v2, which made the training labels ([doi:10.1038/s41592-026-03178-8](https://doi.org/10.1038/s41592-026-03178-8)), and the training data, EMPIAR-13391 ([doi:10.6019/EMPIAR-13391](https://doi.org/10.6019/EMPIAR-13391)).
 
-Code: BSD-3-Clause, see [LICENSE](LICENSE). **The weights have no licence yet**; see [THIRD_PARTY.md](THIRD_PARTY.md).
+Code and weights are public domain ([the Unlicense](LICENSE)): use them for anything. Other people's work we relied on is listed in [THIRD_PARTY.md](THIRD_PARTY.md).
