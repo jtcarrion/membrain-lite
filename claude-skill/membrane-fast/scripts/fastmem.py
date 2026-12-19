@@ -2,19 +2,22 @@
 """fastmem: fast, rough membrane masks for cryo-ET tomograms with a 354k-parameter 3D U-Net that works at 20 A voxels.
 The bundled weights were taught by MemBrain-seg masks (EMPIAR-13391, Dictyostelium lamellae). Needs torch, numpy, scipy, mrcfile (matplotlib for --png).
 
-  fastmem.py segment T1.mrc T2.mrc --out DIR [--zrange Z0 Z1] [--light] [--full-res] [--prob] [--png] [--picks P.csv --tomo NAME]
+  fastmem.py segment T1.mrc T2.mrc --out DIR [--zrange Z0 Z1] [--light] [--full-res] [--prob] [--png] [--picks P.star]
+          run the same command again to continue: finished tomograms are skipped
   fastmem.py train   --pairs pairs.csv --out DIR [--init weights.npz] [--steps 6000]     pairs.csv: tomogram,mask,split[,z0,z1]   split = train | test
           (optional mask_z0,mask_z1 when the mask file covers other slices than the tomogram; empty = whole file)
   fastmem.py score   --pairs pairs.csv [--weights W.npz] [--out scores.csv]              scores the split=test rows only
 
 Masks span the whole input volume (zeros outside --zrange), so pick coordinates need no offset."""
-import argparse, csv, json, os, sys, time
+import argparse, csv, hashlib, json, os, re, sys, time
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np, mrcfile, torch, torch.nn as nn, torch.nn.functional as Fn
 from scipy import ndimage as ni
+from scipy.spatial import cKDTree
 
 VOX = 20.0                      # A; the network only knows membranes at this sampling
 MIN_VOXELS = 250                # connected pieces smaller than this are dropped (250 voxels = 0.002 cubic microns)
+PICK_HEAD = ['x', 'y', 'z', 'membrane_distance_A', 'in_membrane']
 WEIGHTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'assets', 'unet_empiar13391_20A.npz')
 
 
@@ -111,74 +114,143 @@ def infer(net, v, device):
 
 
 # ---------- picks ----------
-def read_picks(path, tomo, use=None):
-    """x,y,z (pixels) from a CSV (x,y,z or cx,cy,cz) or a one-loop/RELION STAR; with a tomogram column, --tomo selects rows by exact name."""
+def read_picks(path, use=None):
+    """Tomogram name of every pick (None without such a column) and x,y,z in pixels, from a CSV (x,y,z or cx,cy,cz) or a one-loop/RELION STAR."""
     if path.endswith('.star'):
-        L = [l.strip() for l in open(path)]; i = next(k for k, l in enumerate(L) if l.startswith('_rlnCoordinateX')); h0 = i
+        with open(path) as h: L = [l.strip() for l in h]
+        i = next((k for k, l in enumerate(L) if l.startswith('_rlnCoordinateX')), None); rows = []
+        if i is None: raise SystemExit(f'{path} has no _rlnCoordinateX column; positions must be in pixels from the corner of the full tomogram')
+        h0 = i
         while L[h0 - 1].startswith('_'): h0 -= 1
         n = h0
-        while L[n].startswith('_'): n += 1
-        cols = [l.split()[0] for l in L[h0:n]]; rows = []
+        while n < len(L) and L[n].startswith('_'): n += 1
+        cols = [l.split()[0] for l in L[h0:n]]
         for l in L[n:]:
             if not l or l.startswith(('data_', '#')): break
             rows.append(dict(zip(cols, l.split())))
         names, xyz = ('_rlnTomoName', '_rlnMicrographName'), ['_rlnCoordinate' + c for c in 'XYZ']
     else:
-        rows = list(csv.DictReader(open(path))); names, xyz = ('tomo', 'tomogram'), list('xyz')
+        with open(path) as h: rows = list(csv.DictReader(h))
+        names, xyz = ('tomo', 'tomogram'), list('xyz')
         sets = [c for c in (['x', 'y', 'z'], ['cx', 'cy', 'cz']) if rows and all(k in rows[0] for k in c)]
         if use is None and len(sets) == 2 and any(float(q[a]) != float(q[b]) for q in rows for a, b in zip(*sets)): raise SystemExit(f'{path} has both x,y,z and cx,cy,cz and they differ (for example z counted from a slab): choose with --picks-cols')
         if sets: xyz = sets[0]
+    if not rows: raise SystemExit(f'no picks read from {path}')
     if use: xyz = use.split(',')
-    if rows and not all(k in rows[0] for k in xyz): raise SystemExit(f'{path} has no columns {xyz}; it has {list(rows[0])}. Choose with --picks-cols')
-    key = next((k for k in names if rows and k in rows[0]), None)
-    if key and len({r[key] for r in rows}) > 1 and not tomo: raise SystemExit(f'{path} holds several tomograms: give --tomo NAME (column {key})')
-    if key and tomo: rows = [r for r in rows if r[key] == tomo]
-    if not rows: raise SystemExit(f'no picks read from {path} (tomogram {tomo!r})')
-    print(f'  picks: columns {",".join(xyz)}, in full-tomogram pixels')
-    return rows, np.array([[float(r[c]) for c in xyz] for r in rows])
+    if not all(k in rows[0] for k in xyz): raise SystemExit(f'{path} has no columns {xyz}; it has {list(rows[0])}. Choose with --picks-cols')
+    key = next((k for k in names if k in rows[0]), None); print(f'picks: {len(rows)} in {path}, columns {",".join(xyz)}, in full-tomogram pixels')
+    return [r[key] for r in rows] if key else None, np.array([[float(r[c]) for c in xyz] for r in rows])
+
+
+def tomo_key(name):
+    """TS_001 for TS_001.tomostar, TS_001.mrc, some/folder/TS_001_10.00Apx.mrc: how picks and tomograms find each other."""
+    return re.sub(r'(_\d+(\.\d+)?Apx)?(\.(tomostar|mrcs?|rec|st|star))?$', '', os.path.basename(name), flags=re.I)
+
+
+def match_picks(path, stems, tomo=None, use=None):
+    """{tomogram: x,y,z}. Stops before any computing if the picks cannot belong to these tomograms."""
+    names, xyz = read_picks(path, use)
+    if tomo and len(stems) > 1: raise SystemExit('--tomo is for a single tomogram; with several, picks are matched by name: leave it out')
+    if names is None:
+        if len(stems) > 1: raise SystemExit(f'{path} has no tomogram column (CSV: tomogram or tomo; STAR: _rlnTomoName or _rlnMicrographName), so it can only be used with one tomogram')
+        return {stems[0]: xyz}
+    names = np.array(names); have = sorted(set(names))
+    if tomo: pick = {stems[0]: names == tomo}
+    elif len(stems) == 1 and len(have) == 1:
+        pick = {stems[0]: names == have[0]}
+        if tomo_key(have[0]) != tomo_key(stems[0]): print(f'  note: the picks are named {have[0]}, the tomogram {stems[0]}')
+    else: keys = np.array([tomo_key(n) for n in names]); pick = {s: keys == tomo_key(s) for s in stems}
+    none = [s for s in stems if not pick[s].any()]; used = np.any(list(pick.values()), 0)
+    if len(none) == len(stems): raise SystemExit(f'no picks in {path} belong to ' + (f'--tomo {tomo}' if tomo else f'{stems[0]}' + (' or the other tomograms' if len(stems) > 1 else '')) + f'. Names in the file: {", ".join(have[:5])}' + (' ...' if len(have) > 5 else ''))
+    if none: print(f'  WARNING: no picks for {len(none)} of {len(stems)} tomograms: {", ".join(none[:5])}' + (' ...' if len(none) > 5 else ''))
+    if not used.all() and not tomo: print(f'  note: {(~used).sum()} picks belong to tomograms not given here')
+    return {s: xyz[k] for s, k in pick.items() if k.any()}
+
+
+def pick_distances(xyz, M, vox, apix):
+    """Distance (A) from each pick to the nearest mask voxel, 0 inside; apix: pixel size of the picks."""
+    s = np.floor((xyz + .5) * apix / vox).astype(int)[:, ::-1]; bad = ((s < -1) | (s > np.array(M.shape))).any(1)
+    if bad.any(): print(f'  WARNING: {bad.sum()} of {len(s)} picks lie outside the volume; check --picks-apix')
+    if not M.any(): return np.full(len(s), np.inf)
+    return cKDTree(np.argwhere(M), compact_nodes=False, balanced_tree=False).query(np.clip(s, 0, np.array(M.shape) - 1))[0] * vox      # same values as a distance transform, about 15x faster
 
 
 # ---------- commands ----------
+def grid(apix, full):
+    """The 20 A grid of a tomogram: voxel size, shape, input voxels per 20 A voxel, and whether that is a whole number."""
+    f = VOX / apix; k = int(round(f)); whole = k >= 1 and abs(f - k) < .02 * k; shape = [s // k if whole else max(1, int(round(s / f))) for s in full]
+    return (apix * k if whole else apix * full[2] / shape[2]), shape, (k if whole else f), whole
+
+
+def save_mrc(path, q, px, label):
+    """Written under another name first, so that a file with the final name is always complete."""
+    tmp = f'{path}.{os.getpid()}.tmp'
+    with mrcfile.new(tmp, overwrite=True) as h: h.set_data(q); h.voxel_size = px; h.add_label(label)
+    os.replace(tmp, path)
+
+
+def made_with(path, label):
+    if not os.path.exists(path): return False
+    with mrcfile.mmap(path, permissive=True, mode='r') as m: return label in m.get_labels()
+
+
 def segment(a):
-    dev = a.device or ('cuda' if torch.cuda.is_available() else 'cpu'); net, meta = load_weights(a.weights, dev); th = a.threshold or meta['threshold']
-    if a.picks and len(a.tomograms) > 1: raise SystemExit('--picks works on one tomogram at a time')
-    z0, z1 = a.zrange or (None, None); os.makedirs(a.out, exist_ok=True)
-    old = [t for t in a.tomograms if os.path.exists(os.path.join(a.out, os.path.splitext(os.path.basename(t))[0] + '_membrane.mrc'))]
-    if old and not a.overwrite: raise SystemExit(f'{len(old)} masks already exist in {a.out}: use a new --out or --overwrite')
-    S = []; stems = [os.path.splitext(os.path.basename(t))[0] for t in a.tomograms]
+    stems = [os.path.splitext(os.path.basename(t))[0] for t in a.tomograms]; out = lambda stem, end: os.path.join(a.out, stem + end)
     if len(set(stems)) < len(stems): raise SystemExit('two inputs share a file name: use separate --out folders')
-    print(f'{dev}, threshold {th}, weights {os.path.basename(a.weights)}')
-    infer(net, np.zeros((16, 64, 64), np.float32), dev)                       # GPU warm-up, so the timings below are honest
+    picks = match_picks(a.picks, stems, a.tomo, a.picks_cols) if a.picks else {}
+    with np.load(a.weights, allow_pickle=False) as z: th = a.threshold or json.loads(str(z['__meta__']))['threshold']
+    with open(a.weights, 'rb') as h: sha = hashlib.sha1(h.read()).hexdigest()[:8]
+    z0, z1 = a.zrange or (None, None); os.makedirs(a.out, exist_ok=True)
+    label = f'fastmem thr={th:g} light={int(a.light)} z={"all" if z0 is None else f"{z0}-{z1}"} apix={f"{a.apix:g}" if a.apix else "file"} min={MIN_VOXELS} w={sha}'      # stored in every mask, so a rerun knows what made it
+    extra = [e for e, on in (('_membrane_prob.mrc', a.prob), ('_membrane_fullres.mrc', a.full_res), ('_membrane.png', a.png)) if on]; todo, done, clash = [], [], []
+    for t, stem in zip(a.tomograms, stems):
+        m = out(stem, '_membrane.mrc')
+        if a.overwrite or not os.path.exists(m): todo.append((t, stem))
+        elif not made_with(m, label) or os.path.getmtime(t) > os.path.getmtime(m): clash.append(stem)
+        elif all(os.path.exists(out(stem, e)) if e.endswith('.png') else made_with(out(stem, e), label) for e in extra): done.append((t, stem))
+        else: todo.append((t, stem))
+    if clash: raise SystemExit(f'{len(clash)} masks in {a.out} were made with other settings, by an older version, or before their tomogram last changed ({", ".join(clash[:3])}{" ..." if len(clash) > 3 else ""}): use a new --out, or --overwrite to redo all')
+    if done: print(f'{len(done)} of {len(stems)} tomograms already finished: skipped')
+
+    dist = {}; T = out('', 'summary.csv'); S = {}
+    if os.path.exists(T):
+        with open(T, newline='') as h: S = {r['tomogram']: r for r in csv.DictReader(h)}
+    def table(path, head, rows):
+        tmp = f'{path}.{os.getpid()}.tmp'
+        with open(tmp, 'w', newline='') as h: w = csv.writer(h); w.writerow(head); w.writerows(rows)
+        os.replace(tmp, path)
+    def measure_picks(stem, M, vox, apix):
+        if stem not in picks: return
+        d = pick_distances(picks[stem], M, vox, a.picks_apix or apix); dist[stem] = [[*q, round(float(e), 1), int(e == 0)] for q, e in zip(picks[stem].tolist(), d)]
+        table(out(stem, '_pick_distances.csv'), PICK_HEAD, dist[stem]); print(f'  {stem}: {len(d)} picks, {(d == 0).sum()} inside a membrane, {(d < 150).sum()} within 150 A', flush=True)
+
+    for t, stem in done:                                                       # distances only need the saved mask
+        if stem in picks: apix, full = header(t, a.apix); measure_picks(stem, mrcfile.read(out(stem, '_membrane.mrc')) > 0, grid(apix, full)[0], apix)
+    if todo:
+        dev = a.device or ('cuda' if torch.cuda.is_available() else 'cpu'); net, _ = load_weights(a.weights, dev); print(f'{dev}, threshold {th}, weights {os.path.basename(a.weights)}')
+        infer(net, np.zeros((16, 64, 64), np.float32), dev)                   # GPU warm-up, so the timings below are honest
     with ThreadPoolExecutor(3) as io:
-        todo = list(zip(a.tomograms, stems)); fut = {}; flip = []
+        fut = {}; flip = []
         for n, (t, stem) in enumerate(todo):
             for t2, s2 in todo[n:n + 3]:                                        # read ahead, at most 3 volumes in memory
                 if s2 not in fut: fut[s2] = io.submit(load_image, t2, a.apix, z0, z1, a.light, dev)
             v = fut.pop(stem).result(); fut[stem] = None; apix, full = header(t, a.apix); t0 = time.time(); p = infer(net, v, dev); m = clean(p > th); dt = time.time() - t0
-            f = VOX / apix; k = int(round(f)); whole = k >= 1 and abs(f - k) < .02 * k; shape = [s // k if whole else max(1, int(round(s / f))) for s in full]; off = (z0 or 0) / (k if whole else f); o = int(round(off))
+            vox, shape, k, whole = grid(apix, full); o = int(round((z0 or 0) / k))
             if whole and (z0 or 0) % k: print(f'  note: z0 is not a multiple of {k}; the mask is shifted by under one 20 A voxel')
             def paste(q): r = np.zeros(shape, q.dtype); n = min(len(q), shape[0] - o); r[o:o + n] = q[:n]; return r
-            M = paste(m); vox = apix * k if whole else apix * full[2] / shape[2]
-            def write(name, q, px):
-                with mrcfile.new(os.path.join(a.out, name), overwrite=a.overwrite) as h: h.set_data(q); h.voxel_size = px
-            write(stem + '_membrane.mrc', M.astype(np.int8), vox)
-            if a.prob: write(stem + '_membrane_prob.mrc', paste(p).astype(np.float32), vox)
+            M = paste(m)
+            if a.prob: save_mrc(out(stem, '_membrane_prob.mrc'), paste(p).astype(np.float32), vox, label)
             if a.full_res:
                 ix = [np.minimum((np.arange(s) * q / s if not whole else np.arange(s) // k).astype(int), q - 1) for s, q in zip(full, shape)]
-                write(stem + '_membrane_fullres.mrc', M[np.ix_(*ix)].astype(np.int8), apix)
-            if a.png: quicklook(os.path.join(a.out, stem + '_membrane.png'), v, m, stem)
-            r = dict(tomogram=stem, membrane_percent=round(100 * m.mean(), 3), seconds=round(dt, 2)); S.append(r); print('  ' + json.dumps(r), flush=True)
+                save_mrc(out(stem, '_membrane_fullres.mrc'), M[np.ix_(*ix)].astype(np.int8), apix, label)
+            if a.png: quicklook(out(stem, '_membrane.png'), v, m, stem)
+            S[stem] = r = dict(tomogram=stem, membrane_percent=round(100 * m.mean(), 3), seconds=round(dt, 2)); table(T, list(r), [[q[c] for c in r] for q in S.values()])
+            save_mrc(out(stem, '_membrane.mrc'), M.astype(np.int8), vox, label); print('  ' + json.dumps(r), flush=True)      # last: a mask means this tomogram is finished
             if not m.any(): print('  WARNING: empty mask. Check the contrast (--light if density is bright) and the pixel size.')
+            measure_picks(stem, M, vox, apix)
             if n < 3: flip.append(clean(infer(net, -v, dev) > th).mean() > m.mean())      # contrast check on the first tomograms
-            if a.picks:
-                rows, xyz = read_picks(a.picks, a.tomo, a.picks_cols); s = np.floor((xyz + .5) * (a.picks_apix or apix) / vox).astype(int)[:, ::-1]; bad = ((s < -1) | (s > np.array(M.shape))).any(1)
-                if bad.any(): print(f'  WARNING: {bad.sum()} of {len(s)} picks lie outside the volume; check --picks-apix')
-                i = tuple(np.clip(s, 0, np.array(M.shape) - 1).T); D = ni.distance_transform_edt(~M) * vox if M.any() else np.full(M.shape, np.inf); d = D[i]
-                with open(os.path.join(a.out, stem + '_pick_distances.csv'), 'w' if a.overwrite else 'x', newline='') as h:
-                    w = csv.writer(h); w.writerow(['x', 'y', 'z', 'membrane_distance_A', 'in_membrane']); w.writerows([*q, round(float(e), 1), int(e == 0)] for q, e in zip(xyz.tolist(), d))
-                print(f'  {len(d)} picks: {(d == 0).sum()} inside a membrane, {(d < 150).sum()} within 150 A')
     if sum(flip) * 2 > len(flip): print(f'WARNING: {sum(flip)} of the first {len(flip)} tomograms give MORE membrane with the contrast flipped. The contrast is probably wrong: look at a --png, then ' + ('drop' if a.light else 'add') + ' --light')
-    with open(os.path.join(a.out, 'summary.csv'), 'w', newline='') as h: w = csv.DictWriter(h, S[0]); w.writeheader(); w.writerows(S)
+    if len(stems) > 1 and dist: table(out('', 'all_pick_distances.csv'), ['tomogram'] + PICK_HEAD, [[s] + q for s in stems if s in dist for q in dist[s]])
 
 
 def quicklook(path, v, m, title):
@@ -250,7 +322,7 @@ if __name__ == '__main__':
     P = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); S = P.add_subparsers(dest='cmd', required=True)
     s = S.add_parser('segment', help='masks (and pick distances) for tomograms'); s.add_argument('tomograms', nargs='+'); s.add_argument('--out', required=True)
     s.add_argument('--zrange', nargs=2, type=int, metavar=('Z0', 'Z1'), help='input slices that hold the sample'); s.add_argument('--apix', type=float, help='override the header'); s.add_argument('--full-res', action='store_true', help='also write the mask on the input grid')
-    s.add_argument('--prob', action='store_true'); s.add_argument('--png', action='store_true', help='picture to check by eye'); s.add_argument('--picks', help='CSV or STAR, pixels'); s.add_argument('--tomo', help='tomogram name in the picks file'); s.add_argument('--picks-apix', type=float, help='pixel size of the pick coordinates if not the tomogram\'s'); s.add_argument('--picks-cols', help='coordinate columns, e.g. cx,cy,cz; must count from the corner of the full tomogram'); s.add_argument('--overwrite', action='store_true'); s.set_defaults(f=segment)
+    s.add_argument('--prob', action='store_true'); s.add_argument('--png', action='store_true', help='picture to check by eye'); s.add_argument('--picks', help='CSV or STAR, pixels; with several tomograms it needs a tomogram name column'); s.add_argument('--tomo', help='tomogram name in the picks file, if it differs from the file name (one tomogram only)'); s.add_argument('--picks-apix', type=float, help='pixel size of the pick coordinates if not the tomogram\'s'); s.add_argument('--picks-cols', help='coordinate columns, e.g. cx,cy,cz; must count from the corner of the full tomogram'); s.add_argument('--overwrite', action='store_true', help='redo finished tomograms'); s.set_defaults(f=segment)
     t = S.add_parser('train', help='train or fine-tune on your own masks'); t.add_argument('--pairs', required=True); t.add_argument('--out', required=True); t.add_argument('--init', help='start from these weights'); t.add_argument('--steps', type=int, default=6000); t.add_argument('--seed', type=int, default=0); t.set_defaults(f=train)
     c = S.add_parser('score', help='compare with reference masks'); c.add_argument('--pairs', required=True); c.add_argument('--out'); c.set_defaults(f=score)
     for q in (s, t, c): q.add_argument('--light', action='store_true', help='density is bright in the input (default: dark, as from WarpTools)'); q.add_argument('--device')

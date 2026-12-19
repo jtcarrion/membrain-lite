@@ -28,7 +28,7 @@ The bundled weights were trained on EMPIAR-13391 and tried on three tomograms ea
 
 ```bash
 $PY $T segment TS_001.mrc TS_002.mrc --out masks --png
-$PY $T segment TS_001.mrc --out masks --picks picks.star --tomo TS_001.tomostar    # adds the distance of every pick
+$PY $T segment *.mrc --out masks --picks picks.star    # adds the distance of every pick, for all tomograms
 ```
 
 Give **deconvolved** tomograms with density **dark** (the WarpTools `reconstruction/deconv` output). Any voxel size up to 20 Å works; the tool resamples and reads the size from the header.
@@ -38,11 +38,14 @@ Give **deconvolved** tomograms with density **dark** (the WarpTools `reconstruct
 | `--light` | density is bright in the input |
 | `--zrange Z0 Z1` | only these slices, for speed. The mask still covers the full volume, so pick coordinates need no shift |
 | `--threshold` | default 0.7. Use 0.5 to miss less, 0.9 for fewer false calls |
-| `--picks`, `--tomo`, `--picks-apix` | CSV (x,y,z) or RELION STAR, in pixels; `--picks-apix` if those pixels are not the tomogram's (RELION exports often differ). Coordinates must count from the corner of the **full** tomogram, not a cropped slab; the tool prints the columns it used, and `--picks-cols cx,cy,cz` picks others |
+| `--picks`, `--tomo`, `--picks-apix` | CSV (x,y,z) or RELION STAR, in pixels; `--picks-apix` if those pixels are not the tomogram's (RELION exports often differ). Coordinates must count from the corner of the **full** tomogram, not a cropped slab; the tool prints the columns it used, and `--picks-cols cx,cy,cz` picks others. One file can cover many tomograms: `TS_001.tomostar` matches `TS_001.mrc` and `TS_001_10.00Apx.mrc`; `--tomo NAME` is only for a single tomogram whose name differs. Files with `_rlnCenteredCoordinate...` only are refused |
+| `--overwrite` | redo finished tomograms |
 | `--png`, `--prob`, `--full-res` | picture, probability map, mask on the input grid |
 | `--device cpu` | no GPU: about 1 min per tomogram on 8 cores |
 
-Outputs per tomogram: `<name>_membrane.mrc` (0/1, 20 Å), `<name>_pick_distances.csv` (Å; 0 = inside the mask), and `summary.csv`.
+Outputs per tomogram: `<name>_membrane.mrc` (0/1, 20 Å), `<name>_pick_distances.csv` (Å; 0 = inside the mask), and for the whole run `all_pick_distances.csv` and `summary.csv`.
+
+**Continuing.** The same command skips finished tomograms, so rerun it after a job limit or when tomograms were added. With `--picks` the distances are always recomputed from the saved masks, without the network. It stops, rather than reuse a mask, if the mask was made with other settings or weights, by an older version, or before its tomogram last changed: use a new `--out` or `--overwrite`. Jobs running at the same time need separate `--out` folders, because they would overwrite each other's summary tables.
 
 **Run many tomograms in one command**: the model loads once and files are read ahead. One GPU is plenty. On a shared cluster submit a job instead of using the login node; ask the user for the partition and account, for example:
 `sbatch -p <gpu-partition> --gres=gpu:1 -c 8 --mem=64G -t 00:30:00 --wrap "$PY $T segment ... --out masks --png"`
