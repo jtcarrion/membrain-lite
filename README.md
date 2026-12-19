@@ -1,10 +1,10 @@
 # membrain-lite
 
-Quick membrane segmentations for cryoET tomograms and distance distributions from 3D particle locations to the nearest membrane. One script, one small 3D U-Net, weights included. The network was trained on masks from [MemBrain v2](https://www.nature.com/articles/s41592-026-03178-8). Not as good as MemBrain but very fast!
+Quick membrane segmentations for cryoET tomograms and distance distributions from 3D particle locations to the nearest membrane. One script, one small 3D U-Net, weights included. The network was trained on masks from [MemBrain v2](https://www.nature.com/articles/s41592-026-03178-8). Not as good as MemBrain but ~20x FASTER! 🚀🚀 (<5 seconds per tomogram)
 
 ![One tomogram slice with the MemBrain-seg mask in orange and the membrain-lite mask in blue, for two tomograms](docs/figures/readme_example.jpg)
 
-*Two EMPIAR-13391 tomograms. Top: 3° tilt steps. Bottom: 10° tilt steps, which is noisier, so expect more false pieces; `--threshold 0.9` removes some of them.*
+*Two EMPIAR-13391 tomograms. Top: 3° tilt steps. Bottom: 10° tilt steps. Signal under `--threshold 0.9` removes some of the "dust"
 
 ## Install
 
@@ -46,7 +46,7 @@ Then **look at the `--png` pictures** for a few tomograms before trusting the re
 | Fix a missing or wrong pixel size | `--apix 10` |
 | Redo an existing output folder | `--overwrite` |
 
-Any voxel size up to 20 Å works. Expect more mistakes in noisy tomograms, coarse tilt steps (10°), and tomograms with little membrane. Ice balls and support-film edges can be marked as membrane.
+Any voxel size up to 20 Å works. Expect more mistakes in noisy tomograms, coarse tilt steps (10°), and tomograms with little membrane. Ice crystals and support-film edges can often be marked as membrane.
 
 ## Distance from picks to membranes
 
