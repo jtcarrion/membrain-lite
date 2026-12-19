@@ -1,6 +1,6 @@
 # membrain-lite
 
-Quick membrane segmentations for cryoET tomograms and distance distributions from 3D particle locations to the nearest membrane. One script, one small 3D U-Net, weights included. The network was trained on masks from MemBrain v2, as described [here](https://www.nature.com/articles/s41592-026-03178-8). Not as good as MemBrain but very fast!
+Quick membrane segmentations for cryoET tomograms and distance distributions from 3D particle locations to the nearest membrane. One script, one small 3D U-Net, weights included. The network was trained on masks from [MemBrain v2](https://www.nature.com/articles/s41592-026-03178-8). Not as good as MemBrain but very fast!
 
 ![One tomogram slice with the MemBrain-seg mask in orange and the membrain-lite mask in blue, for two tomograms](docs/figures/readme_example.jpg)
 
