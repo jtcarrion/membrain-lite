@@ -1,4 +1,4 @@
-"""Quick checks on a made-up tomogram. On the CPU, under a minute. No real data needed.
+"""Quick checks on a made-up tomogram. On the CPU, about a minute. No real data needed.
 
     python tests/test_smoke.py        (or: pytest tests)
     SMOKE_DEVICE=cuda python tests/test_smoke.py      runs the same checks on the GPU
@@ -14,10 +14,15 @@ DEV = os.environ.get('SMOKE_DEVICE', 'cpu')
 APIX, SHAPE, CENTRE, RADIUS = 10.0, (128, 160, 160), (64, 80, 80), 45               # voxels of 10 A; a 450 A vesicle
 
 
-def run(*args):
+def run(*args, fails=False):
     p = subprocess.run([sys.executable, TOOL, *map(str, args)], capture_output=True, text=True)
-    assert p.returncode == 0, p.stdout + p.stderr
-    return p.stdout
+    assert (p.returncode != 0) == fails, p.stdout + p.stderr
+    return p.stderr if fails else p.stdout
+
+
+def load_tool():
+    import importlib.util; sp = importlib.util.spec_from_file_location('fastmem_under_test', TOOL); fm = importlib.util.module_from_spec(sp); sp.loader.exec_module(fm)
+    return fm
 
 
 def write(path, v):
@@ -51,6 +56,40 @@ def test_segment_and_picks():
         assert os.path.getsize(os.path.join(out, 'ves_membrane.png')) > 10000 and os.path.exists(os.path.join(out, 'summary.csv'))
 
 
+def test_many_tomograms_with_picks_and_resume():
+    with tempfile.TemporaryDirectory() as d:
+        A, B = (os.path.join(d, n + '.mrc') for n in ('TS_001_10.00Apx', 'TS_010')); vesicle(A, 1); vesicle(B, 2); out = os.path.join(d, 'masks'); star = os.path.join(d, 'picks.star')
+        P = [('TS_010', 80, 80, 64), ('TS_001', 125, 80, 64), ('TS_100', 1, 1, 1), ('TS_001', 80, 80, 64)]          # mixed order, and one tomogram that is not given
+        with open(star, 'w') as h: h.write('data_particles\n\nloop_\n_rlnTomoName #1\n_rlnCoordinateX #2\n_rlnCoordinateY #3\n_rlnCoordinateZ #4\n' + ''.join('%s.tomostar %g %g %g\n' % q for q in P))
+        mask = lambda n: os.path.join(out, n + '_membrane.mrc'); stamp = lambda n: os.stat(mask(n)).st_mtime_ns; args = ('segment', A, B, '--out', out, '--picks', star)
+        run('segment', A, '--out', out, '--device', DEV); first = stamp('TS_001_10.00Apx')                      # as if the job had stopped after one tomogram
+        o = run(*args, '--device', DEV); assert '1 of 2 tomograms already finished' in o and stamp('TS_001_10.00Apx') == first, o
+        near, mid = (float(r['membrane_distance_A']) for r in rows(os.path.join(out, 'TS_001_10.00Apx_pick_distances.csv'))); assert near <= 20 and mid >= 380
+        a = rows(os.path.join(out, 'all_pick_distances.csv')); assert [(r['tomogram'], float(r['x'])) for r in a] == [('TS_001_10.00Apx', 125), ('TS_001_10.00Apx', 80), ('TS_010', 80)], a
+        assert [r['tomogram'] for r in rows(os.path.join(out, 'summary.csv'))] == ['TS_001_10.00Apx', 'TS_010']
+        o = run(*args, '--device', 'none'); assert '2 of 2 tomograms already finished' in o                            # a device that does not exist: the network must not be needed
+        second = stamp('TS_010'); assert 'other settings' in run(*args, '--threshold', .9, fails=True) and stamp('TS_010') == second
+        os.utime(B, ns=(second + 10 ** 10,) * 2); assert 'TS_010' in run(*args, fails=True); os.utime(B, ns=(second - 10 ** 10,) * 2)      # the tomogram changed after its mask was made
+        o = run(*args, '--device', DEV, '--prob'); assert 'already finished' not in o and os.path.exists(os.path.join(out, 'TS_010_membrane_prob.mrc'))
+        run('segment', A, '--out', out, '--device', DEV, '--threshold', .9, '--overwrite'); assert not [f for f in os.listdir(out) if f.endswith('.tmp')]
+        print('several tomograms: picks matched by name, finished ones skipped')
+
+
+def test_pick_matching_and_distances():
+    fm = load_tool(); k = fm.tomo_key; assert k('a/TS_001_10.00Apx.mrc') == k('TS_001.tomostar') == k('TS_001') == 'TS_001' and k('TS_1') != k('TS_10') and k('00263') == '00263' and k('TS_1.5') == 'TS_1.5'
+    with tempfile.TemporaryDirectory() as d:
+        f = os.path.join(d, 'p.csv')
+        def picks(text, *a):
+            with open(f, 'w') as h: h.write(text)
+            try: return {s: q.tolist() for s, q in fm.match_picks(f, *a).items()}
+            except SystemExit as e: return str(e)
+        T = 'tomogram,x,y,z\nTS_1,1,2,3\nTS_10,4,5,6\n'
+        assert picks(T, ['TS_10', 'TS_1', 'TS_2']) == {'TS_10': [[4, 5, 6]], 'TS_1': [[1, 2, 3]]} and picks(T, ['x'], 'TS_1') == {'x': [[1, 2, 3]]} and picks(T, ['TS_1']) == {'TS_1': [[1, 2, 3]]}
+        assert 'Names in the file: TS_1, TS_10' in picks(T, ['a', 'b']) and 'leave it out' in picks(T, ['TS_1', 'TS_10'], 'TS_1') and 'no tomogram column' in picks('x,y,z\n1,2,3\n', ['a', 'b']) and picks('x,y,z\n1,2,3\n', ['a']) == {'a': [[1, 2, 3]]}
+    from scipy import ndimage as ni; rng = np.random.default_rng(0); M = ni.binary_dilation(rng.random((40, 50, 60)) > .9995, iterations=2); xyz = rng.uniform(0, (119, 99, 79), (500, 3))
+    s = tuple(np.floor((xyz + .5) / 2).astype(int)[:, ::-1].T); assert np.allclose(fm.pick_distances(xyz, M, 20., 10.), ni.distance_transform_edt(~M)[s] * 20) and np.isinf(fm.pick_distances(xyz, M & False, 20., 10.)).all()
+
+
 def test_train_and_score():
     with tempfile.TemporaryDirectory() as d:
         L = ['tomogram,mask,split']
@@ -65,7 +104,7 @@ def test_train_and_score():
 
 
 def test_gpu_out_of_memory_falls_back_to_cpu():
-    import importlib.util; sp = importlib.util.spec_from_file_location('fastmem_under_test', TOOL); fm = importlib.util.module_from_spec(sp); sp.loader.exec_module(fm)
+    fm = load_tool()
     def job(d):
         if d != 'cpu': raise RuntimeError('CUDA out of memory. Tried to allocate 4.00 GiB (made up for this test)')
         return 'ran on the cpu'

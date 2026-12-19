@@ -44,19 +44,21 @@ Then **look at the `--png` pictures** for a few tomograms before trusting the re
 | Try your own cut-offs | `--prob` saves the probability map |
 | Run without a GPU | `--device cpu`, about a minute per tomogram on 8 cores |
 | Fix a missing or wrong pixel size | `--apix 10` |
-| Redo an existing output folder | `--overwrite` |
+| Continue after a stopped run, or add tomograms | Run the same command again; finished tomograms are skipped |
+| Redo finished tomograms | `--overwrite` |
 
 Any voxel size up to 20 Å works. Expect more mistakes in noisy tomograms, coarse tilt steps (10°), and tomograms with little membrane. Ice crystals and support-film edges can often be marked as membrane.
 
 ## Distance from picks to membranes
 
 ```bash
-python scripts/fastmem.py segment TS_001.mrc --out masks_picks --picks picks.star --tomo TS_001.tomostar
+python scripts/fastmem.py segment *.mrc --out masks --picks picks.star
 ```
 
-This writes `TS_001_pick_distances.csv`, in Å; 0 means inside the mask.
+This writes `TS_001_pick_distances.csv` for each tomogram and `all_pick_distances.csv` for all of them, in Å; 0 means inside the mask.
 
-- One tomogram at a time. `--tomo` is its name exactly as in the picks file.
+- One picks file can cover many tomograms. They are matched by name: `TS_001.tomostar` in the picks file goes with `TS_001.mrc` or `TS_001_10.00Apx.mrc`. If the names differ, run that tomogram alone with `--tomo NAME`.
+- New picks? Run the same command with the new file: the masks are reused and the distance files are replaced.
 - Picks are a RELION STAR file or a CSV with `x,y,z`, in pixels from the corner of the **full** tomogram.
 - If the picks use another pixel size than the tomogram, add `--picks-apix`.
 
