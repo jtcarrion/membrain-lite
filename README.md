@@ -2,6 +2,10 @@
 
 Quick membrane masks for cryoET tomograms and distance distributions from 3D particle locations to the nearest membrane. One script, one small 3D U-Net, weights included. This is adapted from MemBrain v2 as described here {https://www.nature.com/articles/s41592-026-03178-8). Not as good as MemBrain but very fast!
 
+![One tomogram slice with the MemBrain-seg mask in orange and the membrain-lite mask in blue, for two tomograms](docs/figures/readme_example.jpg)
+
+*Two EMPIAR-13391 tomograms. Top: 3° tilt steps. Bottom: 10° tilt steps, which is noisier, so expect more false pieces; `--threshold 0.9` removes some of them.*
+
 ## Install
 
 Python 3.8 or newer.
